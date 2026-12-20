@@ -335,6 +335,16 @@ failures double the wait, up to 6 hours; a failure only a human can fix waits th
 hours straight away, since retrying cannot clear it and each retry is a failed login on
 Apple's books. A successful `/login` lifts it. `?force=true` on `/devices` overrides it.
 
+Which failures count as needing a human is decided by exception type, except for
+pyicloud's `PyiCloudFailedLoginException` and `PyiCloudAuthRequiredException`. Those
+name a symptom rather than a cause — pyicloud raises them for anything that goes wrong
+during sign-in, a transient Apple `503` included — so they are settled by the HTTP
+status chained beneath them: a `5xx` is transient, anything else stays an auth failure.
+`last_error` names that cause, e.g. `PyiCloudFailedLoginException: Invalid
+email/password combination. (via HTTPError 503)`. **Read the parenthesis before
+believing the message**: that string is what pyicloud says for a wrong password *and*
+for Apple being briefly unavailable.
+
 The field to graph is `location_age_s` per device, since that captures "her keys haven't
 been seen in three hours", which is the signal that actually matters.
 

@@ -166,17 +166,36 @@ $ kubectl exec deploy/findmy-rest -- sh -c 'printf %s 154315 > /tmp/fmip-2fa-cod
 ```console
 [04:07:34] validate_2fa_code -> True; trusted=True
 [04:07:37] DEVICES OK: 13 devices, 1 with a location
-[04:07:37] DONE
+[04:07:39] REUSE OK: a fresh client sees 13 devices
+[04:07:39] DONE
 ```
 
-`DEVICES OK` is the line that matters: the script checks the session can actually list
-devices rather than trusting `validate_2fa_code()`'s bool. Existing session files are
-renamed `*.stale-<timestamp>`, not deleted. Then delete `/tmp/fmip_login.py` from the
-pod and enable (or leave enabled) the backend.
+**`REUSE OK` is the line that matters, not `DEVICES OK`.** `DEVICES OK` only proves the
+session works in the client the script just built, holding state this process is about
+to throw away. findmy-rest never sees that client — it builds a fresh `PyiCloudService`
+on every reconnect and needs the saved cookie jar to carry a trust token. On 2026-12-19
+`DEVICES OK` passed and the service was asked for 2FA again 25 minutes later, which cost
+a day. `REUSE OK` re-opens a second client against the saved files and is the only
+evidence that the session will outlive the login.
 
-When this session dies, the FMIP backend sets `auth_required`, backs off for 6 hours
-between attempts rather than retrying a login on every poll, and `last_success_age_s`
-grows — alert on that. Fix it by running the script again.
+If you see `REUSE FAILED`, the login has not actually worked, whatever the lines above
+it say. Do not wait for the service to pick it up; it will not.
+
+Existing session files are renamed `*.stale-<timestamp>`, not deleted. Then delete
+`/tmp/fmip_login.py` from the pod and enable (or leave enabled) the backend.
+
+When this session dies, the FMIP backend sets `auth_required`, backs off between
+attempts rather than retrying a login on every poll, and `last_success_age_s` grows —
+alert on that. Fix it by running the script again.
+
+Two cautions, both learned the expensive way on 2026-12-19:
+
+- **Check `retry_in_s` in `/health` first** and run the login just *after* the
+  service's own scheduled attempt. A login racing a poll means two sign-ins at
+  Apple seconds apart, which is how the 503s started.
+- **Do not restart the pod to make it pick the session up.** It reconnects on its
+  own next attempt. Restarting spends another sign-in, and if Apple is already
+  rate-limiting, that extends it.
 
 ## 4. Read it
 

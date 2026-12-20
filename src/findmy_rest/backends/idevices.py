@@ -28,7 +28,7 @@ import time
 from datetime import datetime, timezone
 
 from ..config import Settings
-from ..failures import Backoff, is_auth_failure
+from ..failures import Backoff, describe, is_auth_failure
 from ..models import BackendHealth, Device, Kind, Source
 
 logger = logging.getLogger(__name__)
@@ -111,6 +111,12 @@ class FmipBackend:
         # accountLogin, which is all an expired *service* token needs. Both
         # `.devices` and `refresh()` route through that recovery, so this has to
         # happen before either.
+        #
+        # This is also why `self._api` is dropped below only on a genuine auth
+        # failure. Since a chained 5xx now classifies as transient, a flapping
+        # Apple edge retries against the *same* trusted session instead of
+        # rebuilding a client that would re-enter SRP -- the very relabelling
+        # described above -- on every attempt.
         self._api.authenticate()
 
         manager = self._api.devices
@@ -150,7 +156,7 @@ class FmipBackend:
                 "needs re-authentication" if auth else "transient",
                 delay,
             )
-            self.health.last_error = f"{type(exc).__name__}: {exc}"
+            self.health.last_error = describe(exc)
             if auth:
                 self.health.auth_required = True
                 # Reconnect next time: a fresh PyiCloudService reloads the trusted

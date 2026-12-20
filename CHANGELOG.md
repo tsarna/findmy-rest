@@ -5,6 +5,51 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-20
+
+Fixes from the 2026-12-19 iCloud outage, where an ordinary expired session took
+~24 hours to recover rather than minutes. The session itself was fine throughout:
+an attempt that got through to Apple authenticated normally five hours in.
+
+### Fixed
+
+- **An Apple 503 no longer costs six hours.** pyicloud raises
+  `PyiCloudFailedLoginException: Invalid email/password combination.` for *any*
+  failure during SRP, a transient `503` from `idmsa.apple.com` included — it
+  relabels every API error raised there regardless of cause (`base.py:701`). That
+  exception was classified as "a human must fix this", so each 503 went straight
+  to the 6-hour cap: four of five attempts over 17 hours, while the saved session
+  was valid. `PyiCloudFailedLoginException` and `PyiCloudAuthRequiredException`
+  are now settled by the HTTP status chained underneath them — a `5xx` is
+  transient and retries at the 900s floor, a `4xx` or no status at all stays an
+  auth failure.
+
+  The status is read **structurally**, from `.response.status_code`, never by
+  parsing a message. That is deliberate: FindMy.py's `UnhandledProtocolError`
+  carries its number in text only ("Error response for GSA request: 503"), and a
+  GSA 503 must stay an auth failure — in 2026-09 it meant Apple refusing our
+  client outright until a dependency bump, and it is also how Apple says "rate
+  limited", where retrying extends the lockout.
+
+  A transient classification also keeps `self._api`, so a flapping Apple edge
+  retries against the same trusted session instead of rebuilding a client that
+  would re-enter SRP on every attempt.
+- **`/health` names the real failure.** `last_error` now carries the chained
+  cause — `PyiCloudFailedLoginException: Invalid email/password combination.
+  (via HTTPError 503)` — attributed to whichever exception actually reported the
+  status. Previously `/health` read "Invalid email/password combination" for a
+  day while the password was provably correct, and the 503 was only visible in a
+  pod-log traceback.
+- **`scripts/fmip_login.py` proves the session survives a reconnect.** Its
+  `DEVICES OK` check only ever exercised the client it had just built, holding
+  state the process then discarded. findmy-rest never sees that client: it builds
+  a fresh `PyiCloudService` per reconnect and needs the saved cookie jar to carry
+  a trust token. On 2026-12-19 `DEVICES OK` passed and the service was asked for
+  2FA again 25 minutes later. The script now re-opens a second client against the
+  saved files and reports `REUSE OK`, or exits non-zero with `REUSE FAILED`. It
+  also records whether `trust_session()` ran, which is what distinguishes an
+  eight-week session from a useless one.
+
 ## [0.5.3] - 2026-10-25
 
 Reliability fixes from the 2026-09/10 outages, during which `/health` reported

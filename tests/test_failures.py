@@ -23,7 +23,13 @@ from findmy_rest.app import create_app
 from findmy_rest.backends.accessories import AccessoryBackend
 from findmy_rest.backends.idevices import FmipBackend
 from findmy_rest.config import Settings
-from findmy_rest.failures import MAX_BACKOFF_S, Backoff, is_auth_failure
+from findmy_rest.failures import (
+    MAX_BACKOFF_S,
+    Backoff,
+    describe,
+    http_status,
+    is_auth_failure,
+)
 from findmy_rest.session import AppleSession, AuthRequiredError
 
 # ── classification ────────────────────────────────────────────────────────────
@@ -43,8 +49,36 @@ class PyiCloudFailedLoginException(Exception):
     pass
 
 
+class PyiCloud2FARequiredException(Exception):
+    pass
+
+
 class SubclassOfAuth(PyiCloudFailedLoginException):
     pass
+
+
+class FakeResponse:
+    """Only what http_status() reads off a requests.Response."""
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class FakeHTTPError(Exception):
+    """Shaped like requests.exceptions.HTTPError: the status hangs off .response."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"{status_code} Server Error")
+        self.response = FakeResponse(status_code)
+
+
+def _raised_from(outer: BaseException, *causes: BaseException) -> BaseException:
+    """`outer` raised from the chain `causes`, outermost cause first."""
+    link = outer
+    for cause in causes:
+        link.__cause__ = cause
+        link = cause
+    return outer
 
 
 @pytest.mark.parametrize(
@@ -70,6 +104,84 @@ def test_auth_failures_are_recognised_by_type(exc):
 def test_other_failures_are_transient_whatever_they_say(exc):
     # The old check matched these on their text.
     assert not is_auth_failure(exc)
+
+
+# ── 2026-12-19: Apple 503 wearing a credentials error's clothes ───────────────
+
+
+def test_failed_login_caused_by_a_5xx_is_transient():
+    """The 23:51 and 05:53 chains: Apple 503 relabelled by pyicloud base.py:701."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        PyiCloudAuthRequiredException("<html>503</html>"),
+        FakeHTTPError(503),
+    )
+    assert http_status(exc) == 503
+    assert not is_auth_failure(exc)
+
+
+@pytest.mark.parametrize("status", [401, 403, 400])
+def test_failed_login_caused_by_a_4xx_is_still_an_auth_failure(status):
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        FakeHTTPError(status),
+    )
+    assert is_auth_failure(exc)
+
+
+def test_a_definitive_type_in_the_chain_outranks_a_5xx():
+    """The 16:46 chain: 2FA really was required; the 503 came from recovering."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        FakeHTTPError(503),
+        PyiCloud2FARequiredException("2FA authentication required (HSA2)"),
+    )
+    assert http_status(exc) == 503
+    assert is_auth_failure(exc)
+
+
+def test_a_text_only_503_is_not_a_status():
+    """GSA refusals must stay auth failures: retrying extends the lockout."""
+    exc = UnhandledProtocolError("Error response for GSA request: 503")
+    assert http_status(exc) is None
+    assert is_auth_failure(exc)
+
+
+def test_http_status_ignores_what_carries_no_status():
+    assert http_status(RuntimeError("503 in the message only")) is None
+    assert http_status(PyiCloudFailedLoginException("nothing underneath")) is None
+
+
+def test_http_status_survives_a_cycle():
+    a = RuntimeError("a")
+    b = FakeHTTPError(503)
+    a.__cause__ = b
+    b.__cause__ = a
+    assert http_status(a) == 503
+
+
+def test_describe_names_the_cause_behind_the_relabelling():
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        FakeHTTPError(503),
+    )
+    text = describe(exc)
+    assert "Invalid email/password combination." in text
+    assert "FakeHTTPError 503" in text
+
+
+def test_describe_blames_the_link_that_carries_the_status():
+    """The real 23:51 chain put a status-less wrapper between the two."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        PyiCloudAuthRequiredException("<html>503</html>"),
+        FakeHTTPError(503),
+    )
+    assert describe(exc).endswith("(via FakeHTTPError 503)")
+
+
+def test_describe_is_unchanged_for_a_bare_exception():
+    assert describe(TimeoutError("network")) == "TimeoutError: network"
 
 
 # ── backoff ───────────────────────────────────────────────────────────────────
@@ -146,6 +258,31 @@ async def test_fmip_terms_failure_flags_auth_and_backs_off_to_the_cap(tmp_path):
     assert backend.health.auth_required is True
     assert "PyiCloudAcceptTermsException" in backend.health.last_error
     assert backend.backoff.retry_in_s() > MAX_BACKOFF_S - 60
+
+
+async def test_fmip_503_retries_at_the_floor_and_keeps_the_session(tmp_path):
+    """A flapping Apple edge must not cost 6h, nor throw away a good session.
+
+    Dropping `_api` would make the next attempt rebuild a client and re-enter SRP
+    -- the relabelling in the first place. Keeping it reuses the trusted session.
+    """
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        FakeHTTPError(503),
+    )
+    backend, calls = _fmip(tmp_path, exc)
+    sentinel = object()
+    backend._api = sentinel
+
+    await backend.fetch()
+
+    assert len(calls) == 1
+    assert backend.health.auth_required is False
+    assert backend._api is sentinel
+    assert "FakeHTTPError 503" in backend.health.last_error
+    retry = backend.backoff.retry_in_s()
+    assert retry <= backend._settings.fmip_min_fetch_interval_s
+    assert retry < MAX_BACKOFF_S / 2
 
 
 async def test_fmip_force_overrides_the_backoff(tmp_path):

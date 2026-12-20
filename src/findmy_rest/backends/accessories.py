@@ -20,7 +20,7 @@ from findmy import FindMyAccessory
 from .. import memory
 from ..alignment import AlignmentStore
 from ..config import Settings
-from ..failures import Backoff, is_auth_failure
+from ..failures import Backoff, describe, is_auth_failure
 from ..models import (
     BackendHealth,
     Device,
@@ -341,7 +341,7 @@ class AccessoryBackend:
                 "needs re-authentication" if auth else "transient",
                 delay,
             )
-        self.health.last_error = f"{type(exc).__name__}: {exc}"
+        self.health.last_error = describe(exc)
         if auth:
             self.health.auth_required = True
 
