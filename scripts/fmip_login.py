@@ -15,11 +15,17 @@ a human round trip without a TTY:
 
 Success is judged by actually listing devices, not by validate_2fa_code()'s bool,
 which reduces a wrong code, an expired one and a failed trust step to the same False.
-Any existing session files are renamed `*.stale-<timestamp>`, never deleted.
+Any existing session files are copied to `*.stale-<timestamp>`, never deleted, and
+the live copies are put back if the login fails before producing a usable session.
+That matters more than it sounds: on 2026-12-21 Apple refused `signin/init` outright
+one second in, and because the previous version renamed the files up front, a login
+that never reached Apple's 2FA step still took out the working session's only
+on-disk copy. A refused login must leave the directory as it found it.
 """
 
 import logging
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -54,13 +60,36 @@ from pyicloud import PyiCloudService
 apple_id = os.environ["FINDMY_REST_APPLE_ID"]
 password = os.environ["FINDMY_REST_PASSWORD"]
 
-# Set the dead session aside (kept, not deleted) so the login starts clean.
+# Set the dead session aside so the login starts clean -- but COPY it first and
+# keep the live path restorable. A sign-in that fails has told us nothing about
+# the old session, so destroying it is pure loss.
 COOKIE_DIR.mkdir(parents=True, exist_ok=True)
-for f in COOKIE_DIR.iterdir():
+_preserved: list[tuple[Path, Path]] = []
+for f in sorted(COOKIE_DIR.iterdir()):
     if f.suffix in (".session", ".cookiejar"):
-        f.rename(f.with_name(f"{f.name}.stale-{STAMP}"))
-        say(f"set aside {f.name}")
+        backup = f.with_name(f"{f.name}.stale-{STAMP}")
+        shutil.copy2(f, backup)
+        f.unlink()
+        _preserved.append((f, backup))
+        say(f"set aside {f.name} -> {backup.name}")
 CODE_FILE.unlink(missing_ok=True)
+
+
+def give_up(code: int) -> None:
+    """Exit, having put the previous session back where the service expects it.
+
+    Only for paths that failed BEFORE a usable session existed. Once one does,
+    restoring would clobber the thing we came here to create.
+    """
+    for live, backup in _preserved:
+        if not live.exists() and backup.exists():
+            shutil.copy2(backup, live)
+            live.chmod(0o600)
+            say(f"restored {live.name} (backup kept as {backup.name})")
+    if _preserved:
+        say("previous session is back in place; nothing was lost")
+    sys.exit(code)
+
 
 say("signing in")
 try:
@@ -69,7 +98,7 @@ except Exception as exc:  # noqa: BLE001 - report any failure, then exit non-zer
     say(f"SIGN-IN FAILED: {type(exc).__name__}: {exc}")
     for line in capture.lines:
         say(f"  pyicloud: {line}")
-    sys.exit(1)
+    give_up(1)
 
 say(
     f"requires_2fa={api.requires_2fa} requires_2sa={api.requires_2sa} trusted={api.is_trusted_session}"
@@ -87,7 +116,7 @@ if api.requires_2fa:
         time.sleep(2)
     if not CODE_FILE.exists():
         say("TIMED OUT waiting for the code")
-        sys.exit(2)
+        give_up(2)
     code = CODE_FILE.read_text().strip()
     CODE_FILE.unlink(missing_ok=True)
     say(f"validating code ({len(code)} digits)")
@@ -114,7 +143,7 @@ try:
     say(f"DEVICES OK: {len(devices)} devices, {with_loc} with a location")
 except Exception as exc:  # noqa: BLE001 - report any failure, then exit non-zero
     say(f"DEVICE FETCH FAILED: {type(exc).__name__}: {exc}")
-    sys.exit(3)
+    give_up(3)
 
 say("files now in cookie dir: " + ", ".join(sorted(p.name for p in COOKIE_DIR.iterdir())))
 
@@ -132,6 +161,11 @@ try:
             f" (requires_2fa={reuse.requires_2fa} requires_2sa={reuse.requires_2sa})."
             " The saved session will not survive a findmy-rest reconnect."
         )
+        say(
+            "  Keeping it anyway -- it is newer than the backup, and which of the two"
+            " is worth less is a judgement call, not the script's to make."
+        )
+        say(f"  To go back: copy *.stale-{STAMP} over the live names in {COOKIE_DIR}")
         sys.exit(4)
     reuse.authenticate()
     reuse_manager = reuse.devices
@@ -142,6 +176,7 @@ except SystemExit:
 except Exception as exc:  # noqa: BLE001 - report any failure, then exit non-zero
     say(f"REUSE FAILED: {type(exc).__name__}: {exc}")
     say("  The saved session will not survive a findmy-rest reconnect.")
+    say(f"  To go back: copy *.stale-{STAMP} over the live names in {COOKIE_DIR}")
     sys.exit(4)
 
 say("DONE")

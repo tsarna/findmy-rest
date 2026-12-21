@@ -188,16 +188,28 @@ When this session dies, the FMIP backend sets `auth_required`, backs off between
 attempts rather than retrying a login on every poll, and `last_success_age_s` grows —
 alert on that. Fix it by running the script again.
 
-Two cautions, both learned the expensive way on 2026-12-19:
+Three cautions, each learned the expensive way on 2026-12-19 and 2026-12-21:
 
-- **Check `retry_in_s` in `/health` first** and run the login just *after* the
-  service's own scheduled attempt. A login racing a poll means two sign-ins at
-  Apple seconds apart, which is how the 503s started.
-- **Do not restart the pod to make it pick the session up.** It reconnects on its
-  own next attempt. Restarting spends another sign-in, and if Apple is already
-  rate-limiting, that extends it.
+- **Check `retry_in_s` in `/health` first**, and put as much time as possible
+  between the login and the service's last sign-in — *not* just after it. The
+  earlier advice here said the opposite, to dodge a simultaneous poll, and on
+  2026-12-21 following it put a login five minutes behind a service renewal:
+  Apple refused `signin/init` outright with `-900007` one second in, having
+  accepted the renewal and texted a code moments before. A sign-in casts a shadow
+  over the next one for a window we have not measured, so a backoff is an
+  opportunity — a 6h `retry_in_s` is six quiet hours to log in, not six hours of
+  being stuck. Aim for hours of clearance, and stop if a login is refused rather
+  than trying again.
+- **Do not restart the pod to force a retry.** Restarting spends a sign-in, and if
+  Apple is already rate-limiting, that extends it. Note the two cases are
+  different, and conflating them cost a 6h outage on 2026-12-21: restarting to
+  *hurry an attempt along* is the mistake, but a restart is the only way to
+  **adopt a session a login just wrote**, because `_api` is dropped only on an
+  auth failure, so a healthy process never re-reads the cookie directory. Expect
+  the restart to cost one sign-in and to lose the working in-memory client, which
+  is a real cost if the new session then turns out to be refused.
 
-And a third, from 2026-12-21: **before re-running the login, check whether the
+The third needs more than a line. **Before re-running the login, check whether the
 session is actually dead.** A dead session and a rate-limited one read almost
 identically in `/health` -- `auth_required: true` with a `-900007` or 503
 `last_error` -- but the log tells them apart:
