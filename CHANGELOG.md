@@ -5,6 +5,43 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-21
+
+Stops spending Apple sign-ins on every poll. 0.5.4 made a transient 503 cheap;
+this removes the thing that was provoking Apple in the first place.
+
+### Fixed
+
+- **One Apple sign-in per hour, not per fetch.** `_fetch_blocking` called
+  `authenticate()` before every fetch, deliberately -- it pre-empts pyicloud's own
+  recovery, which answers an expired *service* token with
+  `authenticate(force_refresh=True)` and throws a good trusted session into a full
+  SRP re-login. What was missed is that each of those calls is itself a full
+  `accountLogin`: pyicloud's cheap validate-and-reuse path
+  (`_try_reuse_cached_session` -> `_validate_token`) opens by requiring an
+  `X-APPLE-WEBAUTH-TOKEN` cookie, and Apple has never issued this account one --
+  it is absent from every cookiejar generation on disk, including the one that ran
+  for eight weeks. So the 900s fetch floor meant ~96 full sign-ins a day.
+
+  Apple tolerated that until 2026-12-19, then began answering the 5th or 6th
+  sign-in in a ~6h window with `hsaTrustedBrowser: false`. pyicloud reads an
+  untrusted session as 2FA-required, falls back to SRP, and SRP is refused with
+  service error `-900007` -- which also texts the account holder a verification
+  code. Each cycle cost a 6h backoff, so the backend served roughly 45 minutes out
+  of every 6 hours while the saved session and its trust token were provably fine
+  (`X-APPLE-WEBAUTH-HSA-TRUST` valid for another 58 days throughout).
+
+  The sign-in is now renewed only when the last one is older than
+  `fmip_reauth_interval_s` (default 3600s, `FINDMY_REST_FMIP_REAUTH_INTERVAL`), or
+  immediately after any failure. The pre-emption the comment argued for is kept --
+  the fetch path still never discovers a dead service token on its own -- but at
+  ~24 sign-ins a day against the 4-6 per 6h Apple was observed to tolerate.
+
+  Not our bug alone: others hit the same wall at the same time
+  (timlaing/pyicloud#544, filed 2026-11-20 and closed without an explanation), so
+  the budget is Apple's and may tighten again. Widening the interval is the cheap
+  lever; narrowing it towards per-fetch is what broke.
+
 ## [0.5.4] - 2026-12-20
 
 Fixes from the 2026-12-19 iCloud outage, where an ordinary expired session took

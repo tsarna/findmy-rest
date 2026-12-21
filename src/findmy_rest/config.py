@@ -52,6 +52,29 @@ class Settings:
     # moves.
     fmip_min_fetch_interval_s: int = 900
 
+    # How stale a successful Apple sign-in may get before the next fetch renews it.
+    #
+    # Not a performance knob -- Apple rate-limits sign-ins, and exceeding the budget
+    # costs far more than the call saved. pyicloud's cheap reuse path
+    # (`_try_reuse_cached_session` -> `_validate_token`) is unreachable for this
+    # account: it opens by requiring an `X-APPLE-WEBAUTH-TOKEN` cookie that Apple has
+    # never issued us -- absent from every cookiejar generation on disk, including the
+    # one that ran for eight weeks. So *every* `authenticate()` is a full
+    # `accountLogin`, and calling it per fetch meant ~96 a day at the 900s floor.
+    #
+    # Apple tolerated that until 2026-12-19, then started answering the 5th or 6th
+    # sign-in in a ~6h window with `hsaTrustedBrowser: false`. pyicloud reads an
+    # untrusted session as 2FA-required, falls back to SRP, and SRP is refused with
+    # service error -900007 -- which also sends the account holder a verification
+    # code. The result was ~45 minutes of service per 6 hours. Others hit the same
+    # wall at the same time (timlaing/pyicloud#544), so treat the budget as Apple's,
+    # not ours.
+    #
+    # An hour keeps us near one sign-in per hour against the 4-6 per 6h observed to
+    # be tolerated, while still refreshing the findme service token often enough that
+    # `.devices` does not fall into pyicloud's own recovery -- see idevices.py.
+    fmip_reauth_interval_s: int = 3600
+
     # Devices whose name matches any of these are dropped entirely: account cruft that
     # cannot be deleted upstream. Substring match, case-insensitive.
     exclude: tuple[str, ...] = ()
@@ -111,6 +134,7 @@ class Settings:
             port=_int("FINDMY_REST_PORT", 8080),
             min_fetch_interval_s=_int("FINDMY_REST_MIN_FETCH_INTERVAL", 60),
             fmip_min_fetch_interval_s=_int("FINDMY_REST_FMIP_MIN_FETCH_INTERVAL", 900),
+            fmip_reauth_interval_s=_int("FINDMY_REST_FMIP_REAUTH_INTERVAL", 3600),
             exclude=tuple(x.strip() for x in exclude_raw.split(",") if x.strip()),
             enable_fmip=_bool("FINDMY_REST_ENABLE_FMIP", default=False),
             poll_budget_indices=_int("FINDMY_REST_POLL_BUDGET", 5000),

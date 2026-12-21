@@ -197,6 +197,22 @@ Two cautions, both learned the expensive way on 2026-12-19:
   own next attempt. Restarting spends another sign-in, and if Apple is already
   rate-limiting, that extends it.
 
+And a third, from 2026-12-21: **before re-running the login, check whether the
+session is actually dead.** A dead session and a rate-limited one read almost
+identically in `/health` -- `auth_required: true` with a `-900007` or 503
+`last_error` -- but the log tells them apart:
+
+```console
+$ kubectl logs deploy/findmy-rest | grep -E 'devices found|fetch failed'
+```
+
+Successful fetches between failures mean the session works and Apple is refusing
+the *sign-in*, not the credential. A hand login then costs a verification code and
+produces a session that behaves exactly like the one already on disk. Confirm it
+from the cookiejar before reaching for the script: if
+`X-APPLE-WEBAUTH-HSA-TRUST` is still months from expiry, the trust token is fine
+and logging in again fixes nothing.
+
 ## 4. Read it
 
 ```console

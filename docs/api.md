@@ -395,6 +395,17 @@ risked on a later failure.
 attempts earns a `503` from its GSA endpoint, and rapid retries extend the lockout rather
 than clearing it. Wait 20–30 minutes and try once.
 
+The iCloud side has its own, slower budget, and it is easy to exceed without ever
+retrying a *failure*. Every `authenticate()` there is a full `accountLogin`, because
+pyicloud's cheap validate-and-reuse path requires an `X-APPLE-WEBAUTH-TOKEN` cookie Apple
+does not issue us. Renewing per fetch spent ~96 sign-ins a day, and from 2026-12-19 Apple
+answered the 5th or 6th in each ~6h window with `hsaTrustedBrowser: false` — read as
+2FA-required, escalated to SRP, refused with service error `-900007`, and a verification
+code texted to the account holder each time. `fmip_reauth_interval_s` caps this at one
+sign-in an hour. **A healthy session that is merely being throttled looks identical to a
+dead one in `/health`**; what separates them is successful fetches between the failures,
+and a trust cookie still months from expiry.
+
 ### Unattended 2FA, and its guard rails
 
 `FINDMY_REST_2FA_PREFER` decides which method an unattended re-auth uses:

@@ -47,6 +47,10 @@ class FmipBackend:
         # Last *attempt*, successful or not: a failure counts against the floor.
         # None until the first one, so the floor never depends on host uptime.
         self._fetched_at: float | None = None
+        # When the last `authenticate()` succeeded, and whether the next fetch must
+        # renew regardless. None means "never", which forces one on the first fetch.
+        self._authenticated_at: float | None = None
+        self._reauth_forced = False
         self.backoff = Backoff()
         self.health = BackendHealth(enabled=settings.enable_fmip)
 
@@ -90,8 +94,21 @@ class FmipBackend:
             device_status=DEVICE_STATUS.get(str(data.get("deviceStatus")), None),
         )
 
+    def _needs_reauth(self) -> bool:
+        """True when the next fetch should renew the Apple sign-in first.
+
+        Forced after any failure: whatever went wrong, the cheapest way back to a
+        known-good session is one deliberate sign-in rather than discovering mid-fetch
+        that the service token is gone.
+        """
+        if self._reauth_forced or self._authenticated_at is None:
+            return True
+        age = time.monotonic() - self._authenticated_at
+        return age >= self._settings.fmip_reauth_interval_s
+
     def _fetch_blocking(self) -> list[Device]:
-        if self._api is None:
+        fresh_client = self._api is None
+        if fresh_client:
             self._api = self._connect()
 
         # Refresh the service token ourselves, before touching `.devices`.
@@ -117,7 +134,22 @@ class FmipBackend:
         # Apple edge retries against the *same* trusted session instead of
         # rebuilding a client that would re-enter SRP -- the very relabelling
         # described above -- on every attempt.
-        self._api.authenticate()
+        #
+        # But on a timer, not on every fetch. Apple rate-limits sign-ins and every
+        # `authenticate()` here is a full `accountLogin` -- pyicloud's cheap
+        # validate-and-reuse path needs an `X-APPLE-WEBAUTH-TOKEN` cookie we have
+        # never been issued -- so per-fetch renewal spent ~96 sign-ins a day and, from
+        # 2026-12-19, got the 5th or 6th in each 6h window answered with
+        # `hsaTrustedBrowser: false`. That reads as 2FA-required, falls back to SRP,
+        # and is refused with -900007, which costs a 6h backoff and texts the account
+        # holder a code. See `fmip_reauth_interval_s` for the full account.
+        #
+        # The window is therefore a budget, not a cache: widening it is cheap, and
+        # narrowing it towards per-fetch is what broke.
+        if fresh_client or self._needs_reauth():
+            self._api.authenticate()
+            self._authenticated_at = time.monotonic()
+            self._reauth_forced = False
 
         manager = self._api.devices
         manager.refresh()  # family devices arrive on a follow-up poll
@@ -157,11 +189,17 @@ class FmipBackend:
                 delay,
             )
             self.health.last_error = describe(exc)
+            # Renew the sign-in on the next attempt whatever the cause. The backoff
+            # already spaced that attempt out, so this costs no extra sign-in -- it
+            # only decides that the one we do spend comes first, deliberately, rather
+            # than from pyicloud's recovery partway through a fetch.
+            self._reauth_forced = True
             if auth:
                 self.health.auth_required = True
                 # Reconnect next time: a fresh PyiCloudService reloads the trusted
                 # session from the cookie directory instead of reusing a dead one.
                 self._api = None
+                self._authenticated_at = None
             return self._cache
 
         self.backoff.succeeded()

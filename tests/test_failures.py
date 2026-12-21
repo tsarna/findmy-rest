@@ -481,3 +481,115 @@ def test_health_reports_ages_and_session_auth(tmp_path):
     assert body["findmy"]["auth_required"] is True
     # The accessory backend is off here (no keys), so it has no age.
     assert body["findmy"]["last_success_age_s"] is None
+
+
+# ── 2026-12-21: Apple's sign-in budget ────────────────────────────────────────
+#
+# `authenticate()` ran before every fetch. Each one is a full `accountLogin` --
+# pyicloud's cheap reuse path needs an `X-APPLE-WEBAUTH-TOKEN` cookie Apple has
+# never issued this account -- so the 900s floor spent ~96 sign-ins a day. From
+# 2026-12-19 Apple answered the 5th or 6th in each 6h window with
+# `hsaTrustedBrowser: false`, which pyicloud reads as 2FA-required, falls back to
+# SRP, and is refused with -900007. fmip served ~45 minutes in every 6 hours.
+
+
+class FakeDeviceData:
+    def __init__(self, data: dict) -> None:
+        self.data = data
+
+
+class FakeManager:
+    """Stands in for FindMyiPhoneServiceManager."""
+
+    def __init__(self, raises: BaseException | None = None) -> None:
+        self.refreshes = 0
+        self._raises = raises
+
+    def refresh(self) -> None:
+        self.refreshes += 1
+        if self._raises is not None:
+            raise self._raises
+
+    def __iter__(self):
+        return iter([FakeDeviceData({"name": "phone", "id": "dev-1"})])
+
+
+class FakeApi:
+    """Counts sign-ins, which is the whole point of the budget."""
+
+    def __init__(self, raises: BaseException | None = None) -> None:
+        self.auth_calls = 0
+        self.devices = FakeManager(raises)
+
+    def authenticate(self) -> None:
+        self.auth_calls += 1
+
+
+def _fmip_api(tmp_path: Path, raises: BaseException | None = None, **kw):
+    settings = Settings(state_dir=tmp_path, enable_fmip=True, **kw)
+    backend = FmipBackend(settings)
+    api = FakeApi(raises)
+    backend._connect = lambda: api
+    return backend, api
+
+
+async def test_fmip_signs_in_once_then_reuses_it_within_the_window(tmp_path):
+    """The regression that mattered: one sign-in per window, not per fetch."""
+    backend, api = _fmip_api(tmp_path)
+
+    for _ in range(12):
+        devices = await backend.fetch(force=True)
+
+    assert api.auth_calls == 1, "a sign-in per fetch is what Apple throttled"
+    assert api.devices.refreshes == 12, "fetches still happen, only the sign-in is gated"
+    assert len(devices) == 1
+    assert backend.health.auth_required is False
+
+
+async def test_fmip_renews_the_signin_once_the_window_lapses(tmp_path):
+    backend, api = _fmip_api(tmp_path, fmip_reauth_interval_s=3600)
+
+    await backend.fetch(force=True)
+    assert api.auth_calls == 1
+
+    # Age the sign-in past the window rather than the clock, so the test says
+    # nothing about how long a fetch takes.
+    backend._authenticated_at -= 3600
+    await backend.fetch(force=True)
+    assert api.auth_calls == 2
+
+    # And the renewed one starts a fresh window.
+    await backend.fetch(force=True)
+    assert api.auth_calls == 2
+
+
+async def test_fmip_failure_forces_the_next_signin(tmp_path):
+    """A failure spends its one attempt on a deliberate sign-in, not a blind fetch."""
+    backend, api = _fmip_api(tmp_path, raises=TimeoutError("network"))
+
+    await backend.fetch(force=True)
+    assert api.auth_calls == 1
+    assert backend._reauth_forced is True
+
+    # Transient, so the client survives -- but the sign-in is renewed anyway.
+    assert backend._api is api
+    api.devices._raises = None
+    await backend.fetch(force=True)
+    assert api.auth_calls == 2
+    assert backend._reauth_forced is False
+    assert backend.health.auth_required is False
+
+
+async def test_fmip_auth_failure_drops_the_client_and_the_signin_clock(tmp_path):
+    backend, _api = _fmip_api(tmp_path, raises=PyiCloudAcceptTermsException("terms"))
+
+    await backend.fetch(force=True)
+    assert backend.health.auth_required is True
+    assert backend._api is None
+    assert backend._authenticated_at is None, "a dropped client must not keep its window"
+
+    # The replacement client signs in immediately, without waiting out the window.
+    replacement = FakeApi()
+    backend._connect = lambda: replacement
+    await backend.fetch(force=True)
+    assert replacement.auth_calls == 1
