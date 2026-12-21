@@ -9,6 +9,8 @@ type and surfaced, and a dead-but-LOGGED_IN session can be replaced by /login.
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 from typing import ClassVar
 
@@ -593,3 +595,38 @@ async def test_fmip_auth_failure_drops_the_client_and_the_signin_clock(tmp_path)
     backend._connect = lambda: replacement
     await backend.fetch(force=True)
     assert replacement.auth_calls == 1
+
+
+async def test_fmip_builds_its_client_without_a_hidden_signin(tmp_path, monkeypatch):
+    """pyicloud's constructor signs in by default, before __init__ returns.
+
+    Left on, building a client cost one `accountLogin` and the gate cost a second a
+    moment later -- two against Apple's budget where one was intended, and a
+    verification code texted to the account holder when the second came back
+    untrusted. `authenticate()` swallows PyiCloud2FARequiredException, so the fetch
+    still succeeded and /health showed nothing.
+    """
+    seen: dict = {}
+
+    class FakeService:
+        def __init__(self, apple_id, password, **kw):
+            seen.update(kw)
+            self.auth_calls = 0
+            self.devices = FakeManager()
+
+        def authenticate(self) -> None:
+            self.auth_calls += 1
+
+    module = types.ModuleType("pyicloud")
+    module.PyiCloudService = FakeService
+    monkeypatch.setitem(sys.modules, "pyicloud", module)
+
+    backend = FmipBackend(Settings(state_dir=tmp_path, enable_fmip=True))
+    await backend.fetch(force=True)
+
+    assert seen.get("authenticate") is False, "the constructor must not sign in"
+    assert backend._api.auth_calls == 1, "exactly one sign-in, and the gate owns it"
+
+    # And the next fetch inside the window adds none at all.
+    await backend.fetch(force=True)
+    assert backend._api.auth_calls == 1

@@ -57,11 +57,20 @@ class FmipBackend:
     def _connect(self):
         from pyicloud import PyiCloudService
 
+        # `authenticate=False`: the constructor signs in by default, and that sign-in
+        # is invisible here -- it happens before __init__ returns. Leaving it on meant
+        # building a client cost one full `accountLogin` and the gate below cost a
+        # second one a moment later, two against Apple's budget where one was intended,
+        # and a verification code texted to the account holder when the second came
+        # back untrusted. `authenticate()` swallows PyiCloud2FARequiredException, so
+        # the fetch still succeeded and nothing in /health showed it. Signing in from
+        # exactly one place is what makes the budget countable.
         return PyiCloudService(
             self._settings.apple_id,
             self._settings.password,
             cookie_directory=str(self._settings.state_dir / "icloud"),
             with_family=True,
+            authenticate=False,
         )
 
     def _to_device(self, data: dict) -> Device:
@@ -107,8 +116,7 @@ class FmipBackend:
         return age >= self._settings.fmip_reauth_interval_s
 
     def _fetch_blocking(self) -> list[Device]:
-        fresh_client = self._api is None
-        if fresh_client:
+        if self._api is None:
             self._api = self._connect()
 
         # Refresh the service token ourselves, before touching `.devices`.
@@ -146,7 +154,9 @@ class FmipBackend:
         #
         # The window is therefore a budget, not a cache: widening it is cheap, and
         # narrowing it towards per-fetch is what broke.
-        if fresh_client or self._needs_reauth():
+        # A new client has `_authenticated_at is None`, so `_needs_reauth()` already
+        # covers it; there is no separate fresh-client branch to double up.
+        if self._needs_reauth():
             self._api.authenticate()
             self._authenticated_at = time.monotonic()
             self._reauth_forced = False

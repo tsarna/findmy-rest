@@ -5,6 +5,33 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-21
+
+A follow-up to 0.5.5, found the same evening when a verification code arrived
+beside a perfectly healthy `/health`.
+
+### Fixed
+
+- **Building a client no longer costs a second, invisible sign-in.**
+  `PyiCloudService.__init__` defaults to `authenticate=True` and signs in before
+  `__init__` returns. `_connect()` left that on, so creating a client cost one full
+  `accountLogin` and the hourly gate cost another a moment later -- two against
+  Apple's budget where one was intended. Harmless while 0.5.5's predecessor signed
+  in on every fetch and this was lost in the noise; a large share of the budget once
+  renewals became hourly.
+
+  It was also silent. `authenticate()` catches `PyiCloud2FARequiredException` and
+  only sets `_requires_mfa`, so when Apple answered the second sign-in with
+  `hsaTrustedBrowser: false` the fetch still succeeded off the webservices map the
+  first login had established. `/health` read `auth_required: false` with devices
+  and no error, while the account holder got a verification text. The only external
+  symptom was that text.
+
+  `_connect()` now passes `authenticate=False` and the gate owns the sign-in, so
+  there is exactly one place that signs in and the budget is countable. A new client
+  has `_authenticated_at is None`, which `_needs_reauth()` already treats as due, so
+  no separate fresh-client branch is needed -- that branch was the bug.
+
 ## [0.5.5] - 2026-12-21
 
 Stops spending Apple sign-ins on every poll. 0.5.4 made a transient 503 cheap;
