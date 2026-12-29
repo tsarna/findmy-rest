@@ -5,6 +5,39 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - 2026-12-29
+
+0.5.4 taught the failure classifier to see through pyicloud's relabelling when a
+**5xx** sat underneath it. Apple also refuses transiently with a **400** carrying a
+service error code in the body, which that rule cannot see.
+
+### Fixed
+
+- **A `-900007` refusal no longer costs six hours.** On 2026-12-29 at 07:28 the fmip
+  backend was refused at `signin/init` with HTTP 400 and service error `-900007`.
+  pyicloud reported it as `PyiCloudFailedLoginException`, the 5xx test did not
+  apply, and the 6h cap was armed -- yet the very same saved session signed in
+  normally at 13:32. The backend was down for six hours for a condition that cleared
+  by itself.
+
+  `-900007` is now on a short allowlist of Apple service error codes treated as
+  transient, read **structurally** out of the response body's documented
+  `serviceErrors` envelope rather than parsed from the exception's message -- the
+  same discipline that keeps FindMy.py's text-only `"GSA request: 503"` an auth
+  failure where it belongs. `signin/init` carries only the username, so a refusal
+  there cannot be a verdict on a password that has not been offered yet.
+
+  Deliberately an allowlist and not a rule about 4xx: an unrecognised 400 is still
+  Apple saying no, and excusing the whole class would give a genuinely rejected
+  credential an endless retry loop.
+
+- **`/health` now names the service error code.** `last_error` read
+  `PyiCloudFailedLoginException ... (via PyiCloudAPIResponseException 400)`, which
+  does not say *which* refusal it was. It now appends the code, e.g.
+  `[-900007]`. Keeping the discriminator out of `/health` is what sent the
+  2026-12-29 diagnosis to the pod log and nowhere else -- the same mistake 0.5.4's
+  `describe()` was written to fix.
+
 ## [0.5.6] - 2026-12-21
 
 A follow-up to 0.5.5, found the same evening when a verification code arrived

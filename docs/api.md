@@ -345,6 +345,17 @@ email/password combination. (via HTTPError 503)`. **Read the parenthesis before
 believing the message**: that string is what pyicloud says for a wrong password *and*
 for Apple being briefly unavailable.
 
+The HTTP status is not the whole story, because Apple also refuses transiently with a
+`400` carrying a service error code in the body. A short allowlist of those codes is
+treated as transient too — currently just `-900007`, returned from `signin/init` with
+`"iteration": 0`, which was observed refusing at 07:28 on 2026-12-29 and accepting the
+same session at 13:32. Those codes are read out of the response body's `serviceErrors`
+envelope, never parsed from the message, and `last_error` appends them in brackets:
+`(via PyiCloudAPIResponseException 400 [-900007])`. It is deliberately an allowlist
+rather than a rule about `4xx`: an unrecognised `400` is still Apple saying no, and
+excusing the whole class would give a genuinely rejected credential an endless retry
+loop.
+
 The field to graph is `location_age_s` per device, since that captures "her keys haven't
 been seen in three hours", which is the signal that actually matters.
 

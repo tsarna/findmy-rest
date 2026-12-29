@@ -31,6 +31,7 @@ from findmy_rest.failures import (
     describe,
     http_status,
     is_auth_failure,
+    service_errors,
 )
 from findmy_rest.session import AppleSession, AuthRequiredError
 
@@ -630,3 +631,151 @@ async def test_fmip_builds_its_client_without_a_hidden_signin(tmp_path, monkeypa
     # And the next fetch inside the window adds none at all.
     await backend.fetch(force=True)
     assert backend._api.auth_calls == 1
+
+
+# ── 2026-12-29: Apple's 400 with a service error in the body ──────────────────
+#
+# 0.5.4 taught the classifier to excuse a chained 5xx. Apple also refuses
+# transiently with HTTP 400 and a code in the body, which that test cannot see, so
+# on 2026-12-29 at 07:28 a `-900007` armed the 6h cap and the same session signed in
+# normally at 13:32. These pin the narrower rule: an allowlist of codes, read
+# structurally out of the response body.
+
+
+class PyiCloudAPIResponseException(Exception):
+    """Shaped like pyicloud's: `.response` is the real requests.Response."""
+
+    def __init__(self, status_code: int, body) -> None:
+        super().__init__(f" ({status_code}): {body!r}")
+        self.response = FakeJSONResponse(status_code, body)
+
+
+class FakeJSONResponse:
+    """A requests.Response as far as the classifier reads it: status plus json()."""
+
+    def __init__(self, status_code: int, body) -> None:
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+def _service_error(code: str, *, status: int = 400):
+    """The real shape of the 2026-12-29 refusal, `iteration: 0` and all."""
+    return PyiCloudAPIResponseException(
+        status,
+        {"iteration": 0, "serviceErrors": [{"code": code, "suppressDismissal": False}]},
+    )
+
+
+def _900007_chain() -> BaseException:
+    """The exact 07:28 chain: _srp_begin raises FailedLogin from the API error."""
+    return _raised_from(
+        PyiCloudFailedLoginException("Failed to initiate srp authentication."),
+        _service_error("-900007"),
+    )
+
+
+def test_service_error_900007_is_transient():
+    exc = _900007_chain()
+    assert http_status(exc) == 400, "still a 400; the status is not what saves it"
+    assert service_errors(exc) == {"-900007"}
+    assert not is_auth_failure(exc)
+
+
+def test_an_unknown_service_error_stays_an_auth_failure():
+    """The allowlist is the point: an unrecognised 400 is still Apple saying no."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        _service_error("-20101"),
+    )
+    assert service_errors(exc) == {"-20101"}
+    assert is_auth_failure(exc)
+
+
+def test_a_bare_400_with_no_body_stays_an_auth_failure():
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        FakeHTTPError(400),
+    )
+    assert service_errors(exc) == set()
+    assert is_auth_failure(exc)
+
+
+def test_a_definitive_type_outranks_a_transient_service_error():
+    """Same ordering rule as the 5xx case: a named cause wins over a status."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Failed to initiate srp authentication."),
+        _service_error("-900007"),
+        PyiCloud2FARequiredException("2FA authentication required (HSA2)"),
+    )
+    assert is_auth_failure(exc)
+
+
+def test_service_errors_walks_the_whole_chain():
+    exc = _raised_from(
+        PyiCloudFailedLoginException("outer"),
+        PyiCloudAuthRequiredException("middle, carries nothing"),
+        _service_error("-900007"),
+    )
+    assert service_errors(exc) == {"-900007"}
+    assert not is_auth_failure(exc)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ValueError("not JSON at all"),
+        "a bare string",
+        ["a", "list"],
+        {"serviceErrors": "not a list"},
+        {"serviceErrors": [{"no_code_key": 1}]},
+        {"no serviceErrors key": True},
+    ],
+)
+def test_an_unreadable_body_yields_no_codes_and_stays_an_auth_failure(body):
+    """Guessing from a shape we do not recognise is how the 0.5.4 bug happened."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("Invalid email/password combination."),
+        PyiCloudAPIResponseException(400, body),
+    )
+    assert service_errors(exc) == set()
+    assert is_auth_failure(exc)
+
+
+def test_a_non_string_service_error_code_is_normalised():
+    """Apple returns the code as a string here, but not on every endpoint."""
+    exc = _raised_from(
+        PyiCloudFailedLoginException("outer"),
+        PyiCloudAPIResponseException(400, {"serviceErrors": [{"code": -900007}]}),
+    )
+    assert service_errors(exc) == {"-900007"}
+    assert not is_auth_failure(exc)
+
+
+def test_describe_names_the_service_error_code():
+    """The discriminator has to reach /health, not just the pod log."""
+    text = describe(_900007_chain())
+    assert "Failed to initiate srp authentication." in text
+    assert "400" in text
+    assert "-900007" in text
+
+
+async def test_fmip_900007_retries_at_the_floor_and_keeps_the_session(tmp_path):
+    """The 07:28 failure, end to end: 15 minutes of darkness instead of six hours."""
+    backend, calls = _fmip(tmp_path, _900007_chain())
+    sentinel = object()
+    backend._api = sentinel
+
+    await backend.fetch()
+
+    assert len(calls) == 1
+    assert backend.health.auth_required is False
+    assert backend._api is sentinel, "a transient refusal must not drop the session"
+    assert "-900007" in backend.health.last_error
+    retry = backend.backoff.retry_in_s()
+    assert retry <= backend._settings.fmip_min_fetch_interval_s
+    assert retry < MAX_BACKOFF_S / 2

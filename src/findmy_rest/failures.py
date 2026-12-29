@@ -20,6 +20,13 @@ message. Charging the 6h cap to a 503 cost ~24h of darkness on 2026-12-19. So tw
 pyicloud types are treated as ambiguous and settled by the HTTP status underneath
 them -- structurally, never by reading the message, which is what keeps a GSA 503
 on the accessory side an auth failure where it belongs.
+
+The fourth rule is the same mistake again, one layer down. Apple also refuses with
+an HTTP 400 carrying a *service error* code in the body, and 0.5.4's 5xx test
+cannot see those: on 2026-12-29 a `-900007` at `signin/init` was charged the 6h cap
+and cleared by itself six hours later. So a short allowlist of service error codes
+known to be transient is read out of the response body -- again structurally, out
+of Apple's documented error envelope, never out of the exception text.
 """
 
 from __future__ import annotations
@@ -67,6 +74,19 @@ AMBIGUOUS_AUTH_FAILURES = frozenset(
         "PyiCloudAuthRequiredException",
     }
 )
+
+# Apple service error codes that mean "not now", not "not ever". Deliberately an
+# allowlist of specific codes rather than a rule about 4xx: a 400 from Apple is
+# usually worth believing, and excusing the whole class would hand a genuinely
+# rejected credential an endless retry loop.
+#
+# -900007 is undocumented. It is returned from `signin/init` with HTTP 400 and
+# `"iteration": 0`, i.e. Apple declined before returning the SRP parameters -- and
+# `signin/init` sends only the username, so it cannot be a verdict on a password
+# that has not been offered yet. Observed to clear on its own: 2026-12-29 07:28
+# refused, 13:32 the same session signed in normally. timlaing/pyicloud#544 reports
+# the identical signature and was closed with no cause found, so this is Apple-side.
+TRANSIENT_SERVICE_ERRORS = frozenset({"-900007"})
 
 # Chain depth to walk. Generous for pyicloud (HTTPError -> APIResponseException
 # -> FailedLoginException is three) and bounded so a pathological chain cannot
@@ -122,6 +142,43 @@ def http_status(exc: BaseException) -> int | None:
     return None
 
 
+def _own_service_errors(exc: BaseException) -> set[str]:
+    """Apple service error codes in `exc`'s own response body, if it has one.
+
+    Structural like `http_status`: it reads the parsed JSON envelope Apple
+    documents (`{"serviceErrors": [{"code": ...}]}`) off the `requests.Response`
+    that pyicloud attaches, and never looks at the exception's message. A body that
+    is missing, unparseable or shaped differently yields nothing rather than
+    guessing -- the caller then falls back to the HTTP status alone.
+    """
+    response = getattr(exc, "response", None)
+    parse = getattr(response, "json", None)
+    if not callable(parse):
+        return set()
+    try:
+        body = parse()
+    except Exception:  # noqa: BLE001 - any unparseable body simply tells us nothing
+        return set()
+    if not isinstance(body, dict):
+        return set()
+    errors = body.get("serviceErrors")
+    if not isinstance(errors, list):
+        return set()
+    codes = set()
+    for item in errors:
+        if isinstance(item, dict) and item.get("code") is not None:
+            codes.add(str(item["code"]).strip())
+    return codes
+
+
+def service_errors(exc: BaseException) -> set[str]:
+    """Every Apple service error code found anywhere in `exc`'s chain."""
+    codes: set[str] = set()
+    for link in _chain(exc):
+        codes |= _own_service_errors(link)
+    return codes
+
+
 def describe(exc: BaseException) -> str:
     """`exc` for /health, naming what it was raised from.
 
@@ -142,6 +199,12 @@ def describe(exc: BaseException) -> str:
     detail = type(blamed).__name__
     if status is not None:
         detail = f"{detail} {status}"
+    # A 400 alone reads as "Apple said no"; the service error code is the part that
+    # says which no it was. Keeping it out of /health is what sent 2026-12-29's
+    # six-hour backoff to the pod log and nowhere else.
+    codes = sorted(_own_service_errors(blamed))
+    if codes:
+        detail = f"{detail} [{', '.join(codes)}]"
     return f"{text} (via {detail})"
 
 
@@ -161,7 +224,11 @@ def is_auth_failure(exc: BaseException) -> bool:
     # Only a symptom to go on. A 5xx names Apple as the cause, which another
     # attempt can clear; anything else (401, 403, no status at all) does not.
     status = http_status(exc)
-    return not (status is not None and 500 <= status < 600)
+    if status is not None and 500 <= status < 600:
+        return False
+    # Apple also refuses transiently with a 4xx carrying a service error code, which
+    # the status test above cannot distinguish from a real rejection.
+    return not (service_errors(exc) & TRANSIENT_SERVICE_ERRORS)
 
 
 class Backoff:
